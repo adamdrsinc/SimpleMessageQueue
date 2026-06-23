@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"sync"
 	"time"
 )
@@ -40,6 +41,8 @@ func (q *AckQueue) Receive() (Message, bool) {
 	q.mutex.Lock()
 	defer q.mutex.Unlock()
 
+	q.RefreshExpired()
+
 	if len(q.pending) == 0 {
 		return Message{}, false
 	}
@@ -57,9 +60,6 @@ func (q *AckQueue) Complete(id string) {
 }
 
 func (q *AckQueue) RefreshExpired() {
-	q.mutex.Lock()
-	defer q.mutex.Unlock()
-
 	now := time.Now()
 	for id, fMsg := range q.inFlight {
 		if now.After(fMsg.deadline) {
@@ -98,7 +98,7 @@ func consumer(q *AckQueue, wg *sync.WaitGroup, done <-chan struct{}) {
 		fmt.Println("processing message", msg.ID)
 
 		//Here would go events defining success
-		success := true
+		success := coinFlip()
 
 		if success {
 			q.Complete(msg.ID)
@@ -108,7 +108,7 @@ func consumer(q *AckQueue, wg *sync.WaitGroup, done <-chan struct{}) {
 }
 
 func main() {
-	queue := NewAckQueue(10)
+	queue := NewAckQueue(100)
 
 	wg := &sync.WaitGroup{}
 	wg.Add(5)
@@ -120,4 +120,9 @@ func main() {
 	go consumer(queue, wg, nil)
 
 	wg.Wait()
+}
+
+func coinFlip() bool {
+	randNum := rand.Float32()
+	return randNum < 0.8
 }
