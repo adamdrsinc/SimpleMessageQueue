@@ -11,38 +11,113 @@ type Message struct {
 	Body string
 }
 
-func producer(queue chan<- Message, wg *sync.WaitGroup) {
-	defer wg.Done()
-
-	for i := 0; i < 10; i++ {
-		msg := Message{
-			ID:   fmt.Sprintf("msg-%d", i),
-			Body: fmt.Sprintf("body-%d", i),
-		}
-
-		queue <- msg
-		fmt.Println("Produced:", msg.ID)
-		time.Sleep(time.Second)
-	}
-
-	close(queue)
+type inFlightMsg struct {
+	msg      Message
+	deadline time.Time
 }
 
-func consumer(queue <-chan Message, wg *sync.WaitGroup) {
+type AckQueue struct {
+	mutex    sync.Mutex
+	pending  []Message
+	inFlight map[string]inFlightMsg
+	timeout  time.Duration
+}
+
+func NewAckQueue(timeout time.Duration) *AckQueue {
+	return &AckQueue{
+		inFlight: make(map[string]inFlightMsg),
+		timeout:  timeout,
+	}
+}
+
+func (q *AckQueue) Publish(msg Message) {
+	q.mutex.Lock()
+	defer q.mutex.Unlock()
+	q.pending = append(q.pending, msg)
+}
+
+func (q *AckQueue) Receive() (Message, bool) {
+	q.mutex.Lock()
+	defer q.mutex.Unlock()
+
+	if len(q.pending) == 0 {
+		return Message{}, false
+	}
+
+	msg := q.pending[0]
+	q.pending = q.pending[1:]
+	q.inFlight[msg.ID] = inFlightMsg{msg: msg, deadline: time.Now().Add(q.timeout)}
+	return msg, true
+}
+
+func (q *AckQueue) Complete(id string) {
+	q.mutex.Lock()
+	defer q.mutex.Unlock()
+	delete(q.inFlight, id)
+}
+
+func (q *AckQueue) RefreshExpired() {
+	q.mutex.Lock()
+	defer q.mutex.Unlock()
+
+	now := time.Now()
+	for id, fMsg := range q.inFlight {
+		if now.After(fMsg.deadline) {
+			q.pending = append(q.pending, fMsg.msg)
+			delete(q.inFlight, id)
+		}
+	}
+}
+
+func producer(q *AckQueue, wg *sync.WaitGroup) {
 	defer wg.Done()
-	for msg := range queue {
-		fmt.Println(fmt.Sprintf("Consumed: %s %s", msg.ID, msg.Body))
+
+	for inc := range 20 {
+		q.Publish(Message{fmt.Sprintf("%d", inc), fmt.Sprintf("Message from ID %d", inc)})
+		inc++
+
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func consumer(q *AckQueue, wg *sync.WaitGroup, done <-chan struct{}) {
+	defer wg.Done()
+
+	for {
+		select {
+		case <-done:
+			return
+		default:
+		}
+
+		msg, ok := q.Receive()
+		if !ok {
+			continue
+		}
+
+		fmt.Println("processing message", msg.ID)
+
+		//Here would go events defining success
+		success := true
+
+		if success {
+			q.Complete(msg.ID)
+			fmt.Println("Finished message", msg.ID, msg.Body)
+		}
 	}
 }
 
 func main() {
-	queue := make(chan Message, 100)
+	queue := NewAckQueue(10)
 
-	var wg sync.WaitGroup
-	wg.Add(2)
+	wg := &sync.WaitGroup{}
+	wg.Add(5)
 
-	go producer(queue, &wg)
-	go consumer(queue, &wg)
+	go producer(queue, wg)
+	go producer(queue, wg)
+	go producer(queue, wg)
+	go consumer(queue, wg, nil)
+	go consumer(queue, wg, nil)
 
 	wg.Wait()
 }
